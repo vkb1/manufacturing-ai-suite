@@ -76,6 +76,7 @@ services:
       INFLUXDB3_ADMIN_TOKEN_FILE: /run/secrets/admin-token
       INFLUXDB3_RETENTION_PERIOD: ${INFLUXDB_RETENTION_DURATION:-none}
       INFLUXDB3_TRIGGER_SPEC: table:wind-turbine-data
+      BATCH_WINDOW: ${BATCH_WINDOW:-20m}
       PROFILING_MODE: "false"
       LOG_LEVEL: ${LOG_LEVEL}
       INFLUXDB_DBNAME: datain
@@ -96,14 +97,20 @@ services:
     - ${DRI_MOUNT_PATH:-/dev/null}:/dev/dri:ro
     - "/run/udev:/run/udev:ro"
     group_add:
+    # render group ID for ubuntu 20.04 host OS
     - "109"
+    # render group ID for ubuntu 22.04 host OS
     - "110"
+    # render group IDs for ubuntu 24.04 host OS
     - "992"
     - "993"
+    # render group ID for reading InfluxDB token
     - "1500"
     # render group ID for ubuntu 26.04 host OS
     - "990"
     devices:
+    # Following devices under /dev filesystem will be needed based on usecase
+    # dri - GPU
     - ${DRI_MOUNT_PATH:-/dev/null}:/dev/dri
 
   ia-grafana:

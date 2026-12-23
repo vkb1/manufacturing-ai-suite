@@ -5,6 +5,7 @@ import math
 import json
 import logging
 import pickle # nosec B403 - loads trusted model file from operator-configured MODEL_PATH, not untrusted input
+import re
 import time
 from datetime import timedelta
 from urllib.request import Request, urlopen
@@ -19,6 +20,16 @@ MODEL_CACHE = {}
 POINTS_RECEIVED = {}
 INPUT_TABLE = "wind-turbine-data"
 OUTPUT_TABLE = "wind-turbine-anomaly-data"
+
+
+def _batch_window_delta(args):
+    batch_window = str((args or {}).get("batch_window", "3m")).strip()
+    match = re.fullmatch(r"([1-9][0-9]*)([smhd])", batch_window)
+    if not match:
+        raise ValueError("batch_window must be a positive duration in seconds, minutes, hours, or days")
+    value, unit = match.groups()
+    unit_name = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}[unit]
+    return timedelta(**{unit_name: int(value)})
 
 
 class _BatchLines:
@@ -71,39 +82,24 @@ def _publish_alerts(influxdb3_local, args, messages):
         return
     for message in messages:
         influxdb3_local.info("Anomaly detected", message)
-    if args.get("mqtt_host"):
-        client = None
+    if args.get("mqtt_url"):
         try:
-            import paho.mqtt.client as mqtt
+            from urllib.parse import urlsplit
 
-            client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-            if args.get("mqtt_tls_ca"):
-                client.tls_set(ca_certs=args["mqtt_tls_ca"])
-            client.connect(args["mqtt_host"], int(args.get("mqtt_port", "1883")), keepalive=10)
-            client.loop_start()
-            pending = [
-                client.publish(
-                    args.get("mqtt_topic", "alerts/wind_turbine"),
-                    message,
-                    qos=int(args.get("mqtt_qos", "1")),
-                )
-                for message in messages
-            ]
-            for publish_result, message in zip(pending, messages):
-                if publish_result.rc != mqtt.MQTT_ERR_SUCCESS:
-                    raise RuntimeError("MQTT publication failed")
-                publish_result.wait_for_publish(timeout=5)
-                if not publish_result.is_published():
-                    raise TimeoutError("MQTT publication did not complete")
-                influxdb3_local.info(
-                    "ALERT " + args.get("mqtt_topic", "alerts/wind_turbine"), message
-                )
+            if urlsplit(args["mqtt_url"]).scheme.lower() not in ("http", "https"):
+                raise ValueError("MQTT alert URL must use HTTP or HTTPS")
+            request = Request(
+                args["mqtt_url"],
+                data=json.dumps({"messages": messages}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(request, timeout=5) as response: # nosec B310 - URL scheme is validated as HTTP or HTTPS
+                if response.status >= 400:
+                    raise RuntimeError(f"MQTT alert API returned HTTP {response.status}")
+            influxdb3_local.info("ALERT sent to MQTT", len(messages), "message(s)")
         except Exception as error:
             influxdb3_local.warn("Unable to publish Wind Turbine MQTT alert:", error)
-        finally:
-            if client is not None:
-                client.loop_stop()
-                client.disconnect()
     if args.get("opcua_url"):
         for message in messages:
             try:
@@ -219,8 +215,8 @@ def process_writes(influxdb3_local, table_batches, args=None):
 
 
 def process_scheduled_call(influxdb3_local, schedule_time, args=None):
-    window_end = schedule_time - timedelta(minutes=3)
-    window_start = window_end - timedelta(minutes=20)
+    window_end = schedule_time
+    window_start = window_end - _batch_window_delta(args)
     window_start = window_start.strftime("%Y-%m-%d %H:%M:%S")
     window_end = window_end.strftime("%Y-%m-%d %H:%M:%S")
     rows = influxdb3_local.query(
